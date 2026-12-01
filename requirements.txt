@@ -1,0 +1,12 @@
+fastapi>=0.115.0
+uvicorn>=0.34.0
+pymupdf>=1.25.0
+faiss-cpu>=1.10.0
+google-generativeai>=0.8.5
+python-dotenv>=1.0.0
+python-multipart>=0.0.20
+PyJWT>=2.9.0
+numpy>=1.25.0
+scikit-learn>=1.5.0
+pytest>=8.0.0
+httpx>=0.28.0

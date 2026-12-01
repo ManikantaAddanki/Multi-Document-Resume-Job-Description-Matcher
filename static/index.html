@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Resume &amp; Job Matcher</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="navbar">
+    <div class="nav-inner">
+      <div class="nav-brand">
+        <span class="brand-name">Resume &amp; Job Matcher</span>
+        <span class="brand-sub">Compare resumes against a job description</span>
+      </div>
+
+      <div id="userNav" class="nav-actions hidden">
+        <span id="currentUserLabel" class="user-label"></span>
+        <input
+          type="password"
+          id="geminiKeyInput"
+          class="key-input"
+          placeholder="Gemini API key (optional)"
+          autocomplete="off"
+        />
+        <button id="logoutBtn" class="btn btn-outline">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Authentication View (Shown when signed out) -->
+  <section id="authView" class="auth-wrapper">
+    <div class="auth-card">
+      <div class="auth-tabs">
+        <button id="showLoginTab" class="auth-tab active" type="button">Sign in</button>
+        <button id="showRegisterTab" class="auth-tab" type="button">Create account</button>
+      </div>
+
+      <!-- Login Form -->
+      <form id="loginForm" class="auth-form">
+        <h2>Welcome back</h2>
+        <p class="help-text">Sign in to manage your uploaded resumes and job matches.</p>
+
+        <label class="field-label" for="loginEmail">Email</label>
+        <input type="email" id="loginEmail" required placeholder="you@example.com" autocomplete="email" />
+
+        <label class="field-label" for="loginPassword">Password</label>
+        <input type="password" id="loginPassword" required placeholder="Enter your password" autocomplete="current-password" />
+
+        <div id="loginError" class="form-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Sign in</button>
+      </form>
+
+      <!-- Register Form -->
+      <form id="registerForm" class="auth-form hidden">
+        <h2>Create your account</h2>
+        <p class="help-text">Register to keep your resumes private and organized.</p>
+
+        <label class="field-label" for="regName">Full name</label>
+        <input type="text" id="regName" required minlength="2" placeholder="Your full name" autocomplete="name" />
+
+        <label class="field-label" for="regEmail">Email</label>
+        <input type="email" id="regEmail" required placeholder="you@example.com" autocomplete="email" />
+
+        <label class="field-label" for="regPassword">Password</label>
+        <input type="password" id="regPassword" required minlength="6" placeholder="At least 6 characters" autocomplete="new-password" />
+
+        <div id="registerError" class="form-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Create account</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main Workspace (Shown when signed in) -->
+  <main id="appView" class="container hidden">
+    <div class="workspace-grid">
+      <!-- Left Column: Documents & Filters -->
+      <aside class="sidebar">
+        <section class="panel">
+          <h3>Upload Resumes (PDF)</h3>
+          <label class="upload-box" id="dropzone">
+            <input type="file" id="pdfInput" accept=".pdf" multiple hidden />
+            <span class="upload-title">Choose PDF files or drag them here</span>
+            <span class="upload-hint">You can upload multiple resumes or project files</span>
+          </label>
+          <div id="uploadStatus" class="status-note"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h3>Your Resumes</h3>
+            <button id="clearAllBtn" class="text-btn danger" type="button">Clear all</button>
+          </div>
+          <div id="documentList" class="doc-list">
+            <p class="muted">No resumes uploaded yet.</p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h3>Filter by Section</h3>
+          <p class="help-text">Choose which resume sections to search:</p>
+          <div class="checkbox-list" id="sectionFilters">
+            <label><input type="checkbox" value="skills" checked /> Skills</label>
+            <label><input type="checkbox" value="experience" checked /> Experience</label>
+            <label><input type="checkbox" value="projects" checked /> Projects</label>
+            <label><input type="checkbox" value="education" checked /> Education</label>
+            <label><input type="checkbox" value="summary" checked /> Summary</label>
+          </div>
+        </section>
+
+        <div id="backendStatus" class="status-footer">Checking server...</div>
+      </aside>
+
+      <!-- Right Column: Job Description & Results -->
+      <section class="main-col">
+        <section class="panel">
+          <div class="panel-header">
+            <h3>Job Description</h3>
+            <button id="loadSampleJdBtn" class="btn btn-outline btn-sm" type="button">Load sample JD</button>
+          </div>
+          <textarea
+            id="jdInput"
+            rows="7"
+            placeholder="Paste the job description here (responsibilities, required skills, qualifications)..."
+          ></textarea>
+          <div class="form-actions">
+            <button id="runMatchBtn" class="btn btn-primary" type="button">Check Match &amp; Suggestions</button>
+            <span id="matchSpinner" class="muted hidden">Analyzing resumes...</span>
+          </div>
+        </section>
+
+        <div class="subtabs">
+          <button class="subtab-btn active" data-tab="matchTab" type="button">Match Report</button>
+          <button class="subtab-btn" data-tab="retrieveTab" type="button">Search Resume Chunks</button>
+        </div>
+
+        <div id="matchTab" class="tab-panel active">
+          <div id="emptyResults" class="panel muted">
+            Upload at least one PDF resume, paste a job description above, and click <strong>Check Match &amp; Suggestions</strong>.
+          </div>
+
+          <div id="matchResults" class="hidden">
+            <div class="summary-row">
+              <section class="panel score-panel">
+                <div class="score-label">Overall Match</div>
+                <div class="score-number" id="overallScore">0%</div>
+                <p id="summaryRecommendation" class="summary-copy"></p>
+                <div id="activeBackends" class="muted small"></div>
+              </section>
+
+              <section class="panel">
+                <h3>Match by Section</h3>
+                <div id="sectionScores" class="section-bars"></div>
+              </section>
+            </div>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h3>Skills Comparison</h3>
+                <span id="skillCoverageBadge" class="tag">0% covered</span>
+              </div>
+              <div class="skills-cols">
+                <div>
+                  <h4 class="col-title ok">Present in Resume</h4>
+                  <div id="matchedSkills" class="tag-list"></div>
+                </div>
+                <div>
+                  <h4 class="col-title warn">Partially Related</h4>
+                  <div id="partialSkills" class="tag-list"></div>
+                </div>
+                <div>
+                  <h4 class="col-title miss">Missing</h4>
+                  <div id="missingSkills" class="tag-list"></div>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <h3>Suggested Bullet Point Rewrites</h3>
+              <div id="bulletRewrites" class="stack"></div>
+            </section>
+
+            <section class="panel">
+              <h3>Practice Interview Questions</h3>
+              <div id="interviewQuestions" class="stack"></div>
+            </section>
+
+            <section class="panel">
+              <h3>Requirement-by-Requirement Evidence</h3>
+              <div id="requirementMatches" class="stack"></div>
+            </section>
+          </div>
+        </div>
+
+        <div id="retrieveTab" class="tab-panel">
+          <section class="panel">
+            <h3>Search Indexed Resume Sections</h3>
+            <p class="help-text">Run a keyword or phrase search across your selected documents and sections.</p>
+            <div class="search-bar">
+              <input type="text" id="retrieveQueryInput" placeholder="e.g. REST APIs, FastAPI, Docker, data pipelines" />
+              <button id="runRetrieveBtn" class="btn btn-primary" type="button">Search</button>
+            </div>
+            <div id="retrieveResults" class="stack" style="margin-top: 14px;"></div>
+          </section>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Chunk Viewer Modal -->
+  <div id="chunkModal" class="modal hidden">
+    <div class="modal-box">
+      <div class="panel-header">
+        <h3 id="modalTitle">Parsed Sections</h3>
+        <button id="closeModalBtn" class="btn btn-outline btn-sm" type="button">Close</button>
+      </div>
+      <div id="modalBody" class="modal-content stack"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

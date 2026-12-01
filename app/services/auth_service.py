@@ -1,0 +1,183 @@
+"""SQLite user store, PBKDF2 password hashing, and JWT session handling."""
+
+import hashlib
+import hmac
+import re
+import secrets
+import sqlite3
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+import jwt
+from fastapi import Header, HTTPException, status
+
+from app.config import settings
+from app.models import UserPublic
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    salt_bytes = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, 200_000)
+    return f"{salt_bytes.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored_hash.split("$", 1)
+        salt_bytes = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except ValueError:
+        return False
+    candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, 200_000)
+    return hmac.compare_digest(candidate, expected)
+
+
+class AuthService:
+    """Manages user registration, credential verification, and JWT issuance."""
+
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        self.db_path = db_path or settings.DB_PATH
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def register_user(self, full_name: str, email: str, password: str) -> UserPublic:
+        clean_name = full_name.strip()
+        clean_email = email.strip().lower()
+        if not clean_name:
+            raise ValueError("Full name is required.")
+        if not _EMAIL_RE.match(clean_email):
+            raise ValueError("Please enter a valid email address.")
+        if len(password) < 6:
+            raise ValueError("Password must be at least 6 characters long.")
+
+        user_id = uuid.uuid4().hex[:12]
+        created_at = datetime.now(timezone.utc).isoformat()
+        pwd_hash = _hash_password(password)
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM users WHERE email = ?", (clean_email,)
+            ).fetchone()
+            if existing:
+                raise ValueError("An account with this email already exists.")
+
+            conn.execute(
+                "INSERT INTO users (id, full_name, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                (user_id, clean_name, clean_email, pwd_hash, created_at),
+            )
+            conn.commit()
+
+        return UserPublic(
+            user_id=user_id,
+            full_name=clean_name,
+            email=clean_email,
+            created_at=created_at,
+        )
+
+    def authenticate_user(self, email: str, password: str) -> UserPublic:
+        clean_email = email.strip().lower()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, full_name, email, password_hash, created_at FROM users WHERE email = ?",
+                (clean_email,),
+            ).fetchone()
+
+        if not row or not _verify_password(password, row["password_hash"]):
+            raise ValueError("Invalid email or password.")
+
+        return UserPublic(
+            user_id=row["id"],
+            full_name=row["full_name"],
+            email=row["email"],
+            created_at=row["created_at"],
+        )
+
+    def get_user_by_id(self, user_id: str) -> Optional[UserPublic]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, full_name, email, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return UserPublic(
+            user_id=row["id"],
+            full_name=row["full_name"],
+            email=row["email"],
+            created_at=row["created_at"],
+        )
+
+    def create_access_token(self, user: UserPublic) -> str:
+        now = datetime.now(timezone.utc)
+        payload = {
+            "sub": user.user_id,
+            "email": user.email,
+            "name": user.full_name,
+            "iat": now,
+            "exp": now + timedelta(hours=settings.JWT_EXPIRE_HOURS),
+        }
+        return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+    def decode_token(self, token: str) -> UserPublic:
+        try:
+            payload = jwt.decode(
+                token,
+                settings.JWT_SECRET_KEY,
+                algorithms=[settings.JWT_ALGORITHM],
+            )
+        except jwt.ExpiredSignatureError as exc:
+            raise ValueError("Session expired. Please sign in again.") from exc
+        except jwt.InvalidTokenError as exc:
+            raise ValueError("Invalid authentication token.") from exc
+
+        user_id = payload.get("sub")
+        if not user_id:
+            raise ValueError("Invalid token subject.")
+        user = self.get_user_by_id(str(user_id))
+        if not user:
+            raise ValueError("User account no longer exists.")
+        return user
+
+
+auth_service = AuthService()
+
+
+def get_current_user(authorization: Optional[str] = Header(default=None)) -> UserPublic:
+    """FastAPI dependency that extracts and validates the Bearer JWT token."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Please sign in.",
+        )
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        return auth_service.decode_token(token)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+        ) from exc
