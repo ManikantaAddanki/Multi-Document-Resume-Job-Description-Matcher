@@ -28,3 +28,14 @@ An end-to-end **RAG-powered AI Career Assistant** built with **FastAPI**, **PyMu
    ```bash
    python -m pytest -v
    ```
+
+## Deployment
+
+This repository includes ready-to-use deployment configurations:
+- **`render.yaml`**: Deploy directly on [Render](https://render.com) via **New + -> Blueprint** connected to your GitHub repo (`PYTHON_VERSION=3.12.7`, auto-generated `JWT_SECRET_KEY`, optional `GEMINI_API_KEY`).
+- **`Dockerfile`**: Deploy to any container host (Railway, Fly.io, Cloud Run, Hugging Face Spaces Docker, or your own VPS):
+  ```bash
+  docker build -t resume-matcher .
+  docker run -p 8000:8000 -e JWT_SECRET_KEY="replace-with-32+-char-secret" -e GEMINI_API_KEY="" resume-matcher
+  ```
+- **`Procfile`**: Supports Railway/Heroku/Buildpack Python deployments.
