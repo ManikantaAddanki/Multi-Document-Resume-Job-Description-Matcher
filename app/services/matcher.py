@@ -3,8 +3,11 @@
 from typing import Dict, List, Optional
 
 from app.models import (
+    CandidateScoreItem,
     MatchRequest,
     MatchResponse,
+    RecruiterCompareRequest,
+    RecruiterCompareResponse,
     RequirementMatch,
     RetrievalRequest,
     RetrievalResponse,
@@ -152,4 +155,98 @@ class CareerMatcherService:
             interview_questions=questions,
             bullet_rewrites=rewrites,
             summary_recommendation=summary_rec,
+        )
+
+    def compare_candidates(
+        self,
+        req: RecruiterCompareRequest,
+        user_id: Optional[str] = None,
+    ) -> RecruiterCompareResponse:
+        """Score and rank each candidate resume individually against the job description."""
+        docs = self.store.list_documents(user_id=user_id)
+        if req.doc_ids:
+            doc_set = set(req.doc_ids)
+            docs = [d for d in docs if d.doc_id in doc_set]
+        if not docs:
+            raise ValueError("No candidate resumes available to compare. Upload at least one PDF first.")
+
+        requirements, jd_skills = self.llm.extract_jd_structure(req.job_description)
+        req_vectors = self.embedder.embed_texts(
+            [r["text"] for r in requirements], task_type="retrieval_query"
+        )
+        jd_vec = self.embedder.embed_texts([req.job_description[:2000]], task_type="retrieval_query")[0]
+
+        ranked: List[CandidateScoreItem] = []
+        for doc in docs:
+            doc_chunks = self.store.get_chunks(
+                sections=req.sections, doc_ids=[doc.doc_id], user_id=user_id
+            )
+            if not doc_chunks:
+                continue
+
+            best_sims: List[float] = []
+            for idx, req_item in enumerate(requirements):
+                target_sections = req.sections or (
+                    ["skills", "experience", "projects"]
+                    if req_item["category"] == "skills"
+                    else ["experience", "projects", "summary"]
+                )
+                hits = self.store.search(
+                    query_vector=req_vectors[idx],
+                    top_k=1,
+                    sections=target_sections,
+                    doc_ids=[doc.doc_id],
+                    user_id=user_id,
+                )
+                if not hits:
+                    hits = self.store.search(
+                        query_vector=req_vectors[idx],
+                        top_k=1,
+                        sections=req.sections,
+                        doc_ids=[doc.doc_id],
+                        user_id=user_id,
+                    )
+                best_sims.append(hits[0].similarity if hits else 0.0)
+
+            section_scores: Dict[str, float] = {}
+            for sec in ("skills", "experience", "projects", "education"):
+                if req.sections and sec not in {s.lower() for s in req.sections}:
+                    continue
+                sec_hits = self.store.search(
+                    query_vector=jd_vec,
+                    top_k=3,
+                    sections=[sec],
+                    doc_ids=[doc.doc_id],
+                    user_id=user_id,
+                )
+                if sec_hits:
+                    section_scores[sec] = round(
+                        (sum(h.similarity for h in sec_hits) / len(sec_hits)) * 100.0, 1
+                    )
+
+            gap = self.llm._compute_skill_gap(jd_skills, doc_chunks)
+            avg_req_sim = sum(best_sims) / len(best_sims) if best_sims else 0.0
+            overall = round((avg_req_sim * 100.0 * 0.6) + (gap.skill_coverage_pct * 0.4), 1)
+            rec_note = (
+                f"{gap.skill_coverage_pct}% skill coverage "
+                f"({len(gap.matched_skills)} matched, {len(gap.missing_skills)} missing)."
+            )
+
+            ranked.append(
+                CandidateScoreItem(
+                    doc_id=doc.doc_id,
+                    filename=doc.filename,
+                    overall_match_score=min(100.0, max(0.0, overall)),
+                    skill_coverage_pct=gap.skill_coverage_pct,
+                    matched_skills=gap.matched_skills,
+                    missing_skills=gap.missing_skills,
+                    section_scores=section_scores,
+                    summary_recommendation=rec_note,
+                )
+            )
+
+        ranked.sort(key=lambda item: item.overall_match_score, reverse=True)
+        return RecruiterCompareResponse(
+            total_candidates=len(ranked),
+            ranked_candidates=ranked,
         )

@@ -4,10 +4,14 @@ from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+VALID_ROLES = {"candidate", "recruiter", "admin"}
+
+
 class RegisterRequest(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=80)
     email: str = Field(..., min_length=5, max_length=120)
     password: str = Field(..., min_length=6, max_length=128)
+    role: str = Field(default="candidate")
 
 
 class LoginRequest(BaseModel):
@@ -19,13 +23,54 @@ class UserPublic(BaseModel):
     user_id: str
     full_name: str
     email: str
+    role: str = "candidate"
     created_at: str
+
+
+class RegisterResponse(BaseModel):
+    message: str
+    user: UserPublic
 
 
 class AuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserPublic
+
+
+class RoleUpdateRequest(BaseModel):
+    role: str
+
+
+class AdminUserSummary(BaseModel):
+    user_id: str
+    full_name: str
+    email: str
+    role: str
+    created_at: str
+    document_count: int
+
+
+class CandidateScoreItem(BaseModel):
+    doc_id: str
+    filename: str
+    overall_match_score: float
+    skill_coverage_pct: float
+    matched_skills: List[str]
+    missing_skills: List[str]
+    section_scores: Dict[str, float]
+    summary_recommendation: str
+
+
+class RecruiterCompareRequest(BaseModel):
+    job_description: str = Field(..., min_length=20)
+    doc_ids: Optional[List[str]] = None
+    sections: Optional[List[str]] = None
+
+
+class RecruiterCompareResponse(BaseModel):
+    total_candidates: int
+    ranked_candidates: List[CandidateScoreItem]
 
 
 class ChunkMetadata(BaseModel):
@@ -52,6 +97,17 @@ class DocumentSummary(BaseModel):
     total_chunks: int
     section_counts: Dict[str, int]
     preview_text: str
+
+
+class AdminOverviewResponse(BaseModel):
+    total_users: int
+    role_counts: Dict[str, int]
+    total_documents: int
+    total_chunks: int
+    embedding_backend: str
+    llm_backend: str
+    users: List[AdminUserSummary]
+    documents: List[DocumentSummary]
 
 
 class UploadResponse(BaseModel):

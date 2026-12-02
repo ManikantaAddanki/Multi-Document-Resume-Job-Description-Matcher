@@ -1,4 +1,4 @@
-"""SQLite user store, PBKDF2 password hashing, and JWT session handling."""
+"""SQLite user store, role management, PBKDF2 password hashing, and JWT sessions."""
 
 import hashlib
 import hmac
@@ -8,13 +8,13 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import jwt
-from fastapi import Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 
 from app.config import settings
-from app.models import UserPublic
+from app.models import VALID_ROLES, UserPublic
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -37,7 +37,7 @@ def _verify_password(password: str, stored_hash: str) -> bool:
 
 
 class AuthService:
-    """Manages user registration, credential verification, and JWT issuance."""
+    """Manages user registration, credential verification, roles, and JWT issuance."""
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self.db_path = db_path or settings.DB_PATH
@@ -58,15 +58,41 @@ class AuthService:
                     full_name TEXT NOT NULL,
                     email TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'candidate',
                     created_at TEXT NOT NULL
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "role" not in cols:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'candidate'"
+                )
             conn.commit()
 
-    def register_user(self, full_name: str, email: str, password: str) -> UserPublic:
+    @staticmethod
+    def _normalize_role(role: str) -> str:
+        clean_role = (role or "candidate").strip().lower()
+        if clean_role not in VALID_ROLES:
+            raise ValueError(
+                f"Invalid role '{role}'. Choose one of: {', '.join(sorted(VALID_ROLES))}."
+            )
+        return clean_role
+
+    def register_user(
+        self,
+        full_name: str,
+        email: str,
+        password: str,
+        role: str = "candidate",
+    ) -> UserPublic:
         clean_name = full_name.strip()
         clean_email = email.strip().lower()
+        clean_role = self._normalize_role(role)
+
         if not clean_name:
             raise ValueError("Full name is required.")
         if not _EMAIL_RE.match(clean_email):
@@ -86,8 +112,11 @@ class AuthService:
                 raise ValueError("An account with this email already exists.")
 
             conn.execute(
-                "INSERT INTO users (id, full_name, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-                (user_id, clean_name, clean_email, pwd_hash, created_at),
+                """
+                INSERT INTO users (id, full_name, email, password_hash, role, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, clean_name, clean_email, pwd_hash, clean_role, created_at),
             )
             conn.commit()
 
@@ -95,6 +124,7 @@ class AuthService:
             user_id=user_id,
             full_name=clean_name,
             email=clean_email,
+            role=clean_role,
             created_at=created_at,
         )
 
@@ -102,7 +132,7 @@ class AuthService:
         clean_email = email.strip().lower()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, full_name, email, password_hash, created_at FROM users WHERE email = ?",
+                "SELECT id, full_name, email, password_hash, role, created_at FROM users WHERE email = ?",
                 (clean_email,),
             ).fetchone()
 
@@ -113,13 +143,14 @@ class AuthService:
             user_id=row["id"],
             full_name=row["full_name"],
             email=row["email"],
+            role=row["role"] or "candidate",
             created_at=row["created_at"],
         )
 
     def get_user_by_id(self, user_id: str) -> Optional[UserPublic]:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, full_name, email, created_at FROM users WHERE id = ?",
+                "SELECT id, full_name, email, role, created_at FROM users WHERE id = ?",
                 (user_id,),
             ).fetchone()
         if not row:
@@ -128,8 +159,46 @@ class AuthService:
             user_id=row["id"],
             full_name=row["full_name"],
             email=row["email"],
+            role=row["role"] or "candidate",
             created_at=row["created_at"],
         )
+
+    def list_users(self) -> List[UserPublic]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, full_name, email, role, created_at FROM users ORDER BY created_at DESC"
+            ).fetchall()
+        return [
+            UserPublic(
+                user_id=r["id"],
+                full_name=r["full_name"],
+                email=r["email"],
+                role=r["role"] or "candidate",
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def update_user_role(self, user_id: str, new_role: str) -> UserPublic:
+        clean_role = self._normalize_role(new_role)
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE users SET role = ? WHERE id = ?",
+                (clean_role, user_id),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                raise ValueError("User not found.")
+        user = self.get_user_by_id(user_id)
+        if not user:
+            raise ValueError("User not found.")
+        return user
+
+    def delete_user(self, user_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            conn.commit()
+            return cur.rowcount > 0
 
     def create_access_token(self, user: UserPublic) -> str:
         now = datetime.now(timezone.utc)
@@ -137,6 +206,7 @@ class AuthService:
             "sub": user.user_id,
             "email": user.email,
             "name": user.full_name,
+            "role": user.role,
             "iat": now,
             "exp": now + timedelta(hours=settings.JWT_EXPIRE_HOURS),
         }
@@ -181,3 +251,18 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> Use
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
         ) from exc
+
+
+def require_roles(*allowed_roles: str):
+    """FastAPI dependency enforcing that the authenticated user holds one of allowed_roles."""
+    allowed = {r.lower() for r in allowed_roles}
+
+    def _checker(current_user: UserPublic = Depends(get_current_user)) -> UserPublic:
+        if current_user.role.lower() not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access restricted to {', '.join(sorted(allowed))} accounts.",
+            )
+        return current_user
+
+    return _checker

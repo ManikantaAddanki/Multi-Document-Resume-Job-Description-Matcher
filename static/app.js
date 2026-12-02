@@ -1,9 +1,11 @@
 const TOKEN_KEY = "resume_matcher_token";
+let activeUser = null;
 
 const authView = document.getElementById("authView");
 const appView = document.getElementById("appView");
 const userNav = document.getElementById("userNav");
 const currentUserLabel = document.getElementById("currentUserLabel");
+const currentUserRole = document.getElementById("currentUserRole");
 const logoutBtn = document.getElementById("logoutBtn");
 
 const showLoginTab = document.getElementById("showLoginTab");
@@ -11,6 +13,7 @@ const showRegisterTab = document.getElementById("showRegisterTab");
 const loginForm = document.getElementById("loginForm");
 const registerForm = document.getElementById("registerForm");
 const loginError = document.getElementById("loginError");
+const loginSuccess = document.getElementById("loginSuccess");
 const registerError = document.getElementById("registerError");
 
 const pdfInput = document.getElementById("pdfInput");
@@ -23,12 +26,21 @@ const geminiKeyInput = document.getElementById("geminiKeyInput");
 const jdInput = document.getElementById("jdInput");
 const loadSampleJdBtn = document.getElementById("loadSampleJdBtn");
 const runMatchBtn = document.getElementById("runMatchBtn");
+const runCompareBtn = document.getElementById("runCompareBtn");
 const matchSpinner = document.getElementById("matchSpinner");
 const emptyResults = document.getElementById("emptyResults");
 const matchResults = document.getElementById("matchResults");
 const retrieveQueryInput = document.getElementById("retrieveQueryInput");
 const runRetrieveBtn = document.getElementById("runRetrieveBtn");
 const retrieveResults = document.getElementById("retrieveResults");
+const recruiterTabBtn = document.getElementById("recruiterTabBtn");
+const recruiterResults = document.getElementById("recruiterResults");
+const adminTabBtn = document.getElementById("adminTabBtn");
+const adminStats = document.getElementById("adminStats");
+const adminUsersTable = document.getElementById("adminUsersTable");
+const adminDocsTable = document.getElementById("adminDocsTable");
+const refreshAdminBtn = document.getElementById("refreshAdminBtn");
+
 const chunkModal = document.getElementById("chunkModal");
 const modalTitle = document.getElementById("modalTitle");
 const modalBody = document.getElementById("modalBody");
@@ -73,42 +85,66 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
+function activateSubtab(tabId) {
+  document.querySelectorAll(".subtab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabId);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === tabId);
+  });
+}
+
+function switchAuthTab(mode) {
+  if (mode === "login") {
+    showLoginTab.classList.add("active");
+    showRegisterTab.classList.remove("active");
+    loginForm.classList.remove("hidden");
+    registerForm.classList.add("hidden");
+    loginError.classList.add("hidden");
+  } else {
+    showRegisterTab.classList.add("active");
+    showLoginTab.classList.remove("active");
+    registerForm.classList.remove("hidden");
+    loginForm.classList.add("hidden");
+    registerError.classList.add("hidden");
+    loginSuccess.classList.add("hidden");
+  }
+}
+
 function showAuthScreen(user = null) {
+  activeUser = user;
   if (user) {
     authView.classList.add("hidden");
     appView.classList.remove("hidden");
     userNav.classList.remove("hidden");
     currentUserLabel.textContent = `${user.full_name} (${user.email})`;
+    currentUserRole.textContent = user.role || "candidate";
+
+    const isRecruiterOrAdmin = user.role === "recruiter" || user.role === "admin";
+    const isAdmin = user.role === "admin";
+    recruiterTabBtn.classList.toggle("hidden", !isRecruiterOrAdmin);
+    runCompareBtn.classList.toggle("hidden", !isRecruiterOrAdmin);
+    adminTabBtn.classList.toggle("hidden", !isAdmin);
+
+    activateSubtab("matchTab");
   } else {
     appView.classList.add("hidden");
     userNav.classList.add("hidden");
     authView.classList.remove("hidden");
     currentUserLabel.textContent = "";
+    currentUserRole.textContent = "";
     matchResults.classList.add("hidden");
     emptyResults.classList.remove("hidden");
   }
 }
 
-// Switch between Sign in and Create account tabs
-showLoginTab.addEventListener("click", () => {
-  showLoginTab.classList.add("active");
-  showRegisterTab.classList.remove("active");
-  loginForm.classList.remove("hidden");
-  registerForm.classList.add("hidden");
-  loginError.classList.add("hidden");
-});
-
-showRegisterTab.addEventListener("click", () => {
-  showRegisterTab.classList.add("active");
-  showLoginTab.classList.remove("active");
-  registerForm.classList.remove("hidden");
-  loginForm.classList.add("hidden");
-  registerError.classList.add("hidden");
-});
+showLoginTab.addEventListener("click", () => switchAuthTab("login"));
+showRegisterTab.addEventListener("click", () => switchAuthTab("register"));
 
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   loginError.classList.add("hidden");
+  loginSuccess.classList.add("hidden");
   const email = document.getElementById("loginEmail").value.trim();
   const password = document.getElementById("loginPassword").value;
 
@@ -124,6 +160,9 @@ loginForm.addEventListener("submit", async (e) => {
     setToken(data.access_token);
     showAuthScreen(data.user);
     await refreshWorkspace();
+    if (data.user.role === "admin") {
+      await loadAdminOverview();
+    }
   } catch (err) {
     loginError.textContent = err.message;
     loginError.classList.remove("hidden");
@@ -135,20 +174,26 @@ registerForm.addEventListener("submit", async (e) => {
   registerError.classList.add("hidden");
   const full_name = document.getElementById("regName").value.trim();
   const email = document.getElementById("regEmail").value.trim();
+  const role = document.getElementById("regRole").value;
   const password = document.getElementById("regPassword").value;
 
   try {
     const res = await fetch("/api/auth/register", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ full_name, email, password }),
+      body: JSON.stringify({ full_name, email, password, role }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Registration failed.");
 
-    setToken(data.access_token);
-    showAuthScreen(data.user);
-    await refreshWorkspace();
+    // Redirect back to the Sign in form instead of entering the app directly
+    registerForm.reset();
+    switchAuthTab("login");
+    document.getElementById("loginEmail").value = email;
+    document.getElementById("loginPassword").value = "";
+    document.getElementById("loginPassword").focus();
+    loginSuccess.textContent = data.message || "Account created! Please sign in to continue.";
+    loginSuccess.classList.remove("hidden");
   } catch (err) {
     registerError.textContent = err.message;
     registerError.classList.remove("hidden");
@@ -158,6 +203,8 @@ registerForm.addEventListener("submit", async (e) => {
 logoutBtn.addEventListener("click", () => {
   setToken("");
   showAuthScreen(null);
+  switchAuthTab("login");
+  loginSuccess.classList.add("hidden");
 });
 
 async function checkSession() {
@@ -172,6 +219,9 @@ async function checkSession() {
     const user = await res.json();
     showAuthScreen(user);
     await refreshWorkspace();
+    if (user.role === "admin") {
+      await loadAdminOverview();
+    }
   } catch {
     setToken("");
     showAuthScreen(null);
@@ -261,6 +311,9 @@ async function uploadFiles(fileList) {
     if (!res.ok) throw new Error(data.detail || "Upload failed");
     uploadStatus.textContent = `Uploaded ${data.documents.length} PDF(s).`;
     await refreshWorkspace();
+    if (activeUser && activeUser.role === "admin") {
+      await loadAdminOverview();
+    }
   } catch (err) {
     uploadStatus.textContent = `Error: ${err.message}`;
   }
@@ -293,6 +346,9 @@ window.inspectChunks = async (docId, filename) => {
 window.deleteDoc = async (docId) => {
   await apiFetch(`/api/resumes/${encodeURIComponent(docId)}`, { method: "DELETE" });
   await refreshWorkspace();
+  if (activeUser && activeUser.role === "admin") {
+    await loadAdminOverview();
+  }
 };
 
 clearAllBtn.addEventListener("click", async () => {
@@ -321,10 +377,10 @@ loadSampleJdBtn.addEventListener("click", () => {
 
 document.querySelectorAll(".subtab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".subtab-btn").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById(btn.dataset.tab).classList.add("active");
+    activateSubtab(btn.dataset.tab);
+    if (btn.dataset.tab === "adminTab" && activeUser && activeUser.role === "admin") {
+      loadAdminOverview();
+    }
   });
 });
 
@@ -353,6 +409,7 @@ runMatchBtn.addEventListener("click", async () => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Match failed");
     renderMatchResults(data);
+    activateSubtab("matchTab");
   } catch (err) {
     alert(err.message);
   } finally {
@@ -360,6 +417,210 @@ runMatchBtn.addEventListener("click", async () => {
     matchSpinner.classList.add("hidden");
   }
 });
+
+runCompareBtn.addEventListener("click", async () => {
+  const jd = jdInput.value.trim();
+  if (jd.length < 20) {
+    alert("Please paste a job description (at least 20 characters).");
+    return;
+  }
+
+  runCompareBtn.disabled = true;
+  matchSpinner.classList.remove("hidden");
+
+  try {
+    const sections = getSelectedSections();
+    const docIds = getSelectedDocIds();
+    const res = await apiFetch("/api/recruiter/compare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        job_description: jd,
+        sections: sections.length ? sections : null,
+        doc_ids: docIds.length ? docIds : null,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Comparison failed");
+    renderRecruiterRanking(data);
+    activateSubtab("recruiterTab");
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    runCompareBtn.disabled = false;
+    matchSpinner.classList.add("hidden");
+  }
+});
+
+function renderRecruiterRanking(data) {
+  const list = data.ranked_candidates || [];
+  if (!list.length) {
+    recruiterResults.innerHTML = `<p class="muted">No candidate resumes matched the selected filters.</p>`;
+    return;
+  }
+
+  recruiterResults.innerHTML = `
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Rank</th>
+            <th>Candidate Resume</th>
+            <th>Overall Score</th>
+            <th>Skill Coverage</th>
+            <th>Matched Skills</th>
+            <th>Missing Skills</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${list
+            .map(
+              (c, idx) => `
+            <tr>
+              <td><strong>#${idx + 1}</strong></td>
+              <td>
+                <strong>${escapeHtml(c.filename)}</strong>
+                <div class="muted small">${escapeHtml(c.summary_recommendation)}</div>
+              </td>
+              <td><strong>${c.overall_match_score}%</strong></td>
+              <td>${c.skill_coverage_pct}%</td>
+              <td><div class="tag-list">${renderTags(c.matched_skills.slice(0, 6), "ok")}</div></td>
+              <td><div class="tag-list">${renderTags(c.missing_skills.slice(0, 6), "miss")}</div></td>
+            </tr>
+          `
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function loadAdminOverview() {
+  try {
+    const res = await apiFetch("/api/admin/overview");
+    if (!res.ok) return;
+    const data = await res.json();
+
+    adminStats.innerHTML = `
+      <div class="stat-card"><div class="stat-val">${data.total_users}</div><div class="stat-lbl">Registered Users</div></div>
+      <div class="stat-card"><div class="stat-val">${data.total_documents}</div><div class="stat-lbl">Total Resumes</div></div>
+      <div class="stat-card"><div class="stat-val">${data.total_chunks}</div><div class="stat-lbl">Indexed Chunks</div></div>
+      <div class="stat-card"><div class="stat-val">${escapeHtml(data.role_counts.recruiter || 0)} / ${escapeHtml(data.role_counts.candidate || 0)}</div><div class="stat-lbl">Recruiters / Candidates</div></div>
+    `;
+
+    adminUsersTable.innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Email</th>
+            <th>Role</th>
+            <th>Resumes</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${(data.users || [])
+            .map((u) => {
+              const isSelf = activeUser && u.user_id === activeUser.user_id;
+              return `
+                <tr>
+                  <td>${escapeHtml(u.full_name)} ${isSelf ? '<span class="tag">You</span>' : ""}</td>
+                  <td>${escapeHtml(u.email)}</td>
+                  <td>
+                    <select ${isSelf ? "disabled" : ""} onchange="adminChangeRole('${escapeHtml(u.user_id)}', this.value)">
+                      <option value="candidate" ${u.role === "candidate" ? "selected" : ""}>candidate</option>
+                      <option value="recruiter" ${u.role === "recruiter" ? "selected" : ""}>recruiter</option>
+                      <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
+                    </select>
+                  </td>
+                  <td>${u.document_count}</td>
+                  <td>
+                    ${
+                      isSelf
+                        ? `<span class="muted small">Active</span>`
+                        : `<button class="text-btn danger" type="button" onclick="adminDeleteUser('${escapeHtml(u.user_id)}')">Delete</button>`
+                    }
+                  </td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+
+    adminDocsTable.innerHTML = (data.documents || []).length
+      ? `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Filename</th>
+            <th>Owner ID</th>
+            <th>Pages</th>
+            <th>Chunks</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${data.documents
+            .map(
+              (d) => `
+            <tr>
+              <td>${escapeHtml(d.filename)}</td>
+              <td class="muted small">${escapeHtml(d.user_id)}</td>
+              <td>${d.pages}</td>
+              <td>${d.total_chunks}</td>
+              <td>
+                <button class="text-btn" type="button" onclick="inspectChunks('${escapeHtml(d.doc_id)}', '${escapeHtml(d.filename)}')">View</button>
+                &nbsp;
+                <button class="text-btn danger" type="button" onclick="adminDeleteDoc('${escapeHtml(d.doc_id)}')">Delete</button>
+              </td>
+            </tr>
+          `
+            )
+            .join("")}
+        </tbody>
+      </table>
+    `
+      : `<p class="muted">No documents indexed across the platform.</p>`;
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+window.adminChangeRole = async (userId, newRole) => {
+  try {
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role: newRole }),
+    });
+    if (!res.ok) {
+      const data = await res.json();
+      alert(data.detail || "Failed to update role.");
+    }
+    await loadAdminOverview();
+  } catch (err) {
+    alert(err.message);
+  }
+};
+
+window.adminDeleteUser = async (userId) => {
+  if (!confirm("Delete this user and all their uploaded resumes?")) return;
+  await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, { method: "DELETE" });
+  await loadAdminOverview();
+  await refreshWorkspace();
+};
+
+window.adminDeleteDoc = async (docId) => {
+  await apiFetch(`/api/admin/resumes/${encodeURIComponent(docId)}`, { method: "DELETE" });
+  await loadAdminOverview();
+  await refreshWorkspace();
+};
+
+refreshAdminBtn.addEventListener("click", loadAdminOverview);
 
 function renderTags(items, cls) {
   if (!items || !items.length) return `<span class="muted small">None</span>`;

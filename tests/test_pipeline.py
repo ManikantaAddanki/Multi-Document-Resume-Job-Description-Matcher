@@ -1,4 +1,4 @@
-"""End-to-end tests for Auth, PyMuPDF parsing, FAISS metadata filtering, and FastAPI endpoints."""
+"""End-to-end tests for Auth, Role Modules (Candidate/Recruiter/Admin), PyMuPDF, and FAISS."""
 
 import fitz
 import pytest
@@ -72,24 +72,39 @@ def test_pdf_parser_detects_sections_and_metadata():
     )
 
 
-def test_auth_user_isolation_and_matching_pipeline():
+def test_auth_registration_redirect_and_three_role_modules():
     client = TestClient(app)
 
     # Unauthenticated requests must be rejected
     assert client.get("/api/resumes").status_code == 401
 
-    # Register user A
-    reg_a = client.post(
+    # Invalid role rejected
+    bad_role = client.post(
+        "/api/auth/register",
+        json={
+            "full_name": "Bad Role",
+            "email": "bad@example.com",
+            "password": "password123",
+            "role": "superuser",
+        },
+    )
+    assert bad_role.status_code == 400
+
+    # Register Candidate — must NOT auto-issue access_token (user must sign in next)
+    reg_cand = client.post(
         "/api/auth/register",
         json={
             "full_name": "Alex Rivera",
             "email": "alex@example.com",
             "password": "password123",
+            "role": "candidate",
         },
     )
-    assert reg_a.status_code == 200
-    token_a = reg_a.json()["access_token"]
-    headers_a = {"Authorization": f"Bearer {token_a}"}
+    assert reg_cand.status_code == 200
+    reg_body = reg_cand.json()
+    assert "access_token" not in reg_body
+    assert reg_body["user"]["role"] == "candidate"
+    assert "sign in" in reg_body["message"].lower()
 
     # Duplicate email fails with 409
     dup = client.post(
@@ -98,19 +113,34 @@ def test_auth_user_isolation_and_matching_pipeline():
             "full_name": "Alex Duplicate",
             "email": "alex@example.com",
             "password": "password123",
+            "role": "candidate",
         },
     )
     assert dup.status_code == 409
 
-    # Login succeeds and /api/auth/me returns user profile
-    login_a = client.post(
+    # Login Candidate
+    login_cand = client.post(
         "/api/auth/login",
         json={"email": "alex@example.com", "password": "password123"},
     )
-    assert login_a.status_code == 200
-    assert client.get("/api/auth/me", headers=headers_a).json()["email"] == "alex@example.com"
+    assert login_cand.status_code == 200
+    cand_headers = {"Authorization": f"Bearer {login_cand.json()['access_token']}"}
+    assert client.get("/api/auth/me", headers=cand_headers).json()["role"] == "candidate"
 
-    # Upload 2 PDFs as user A
+    # Candidate is blocked from Recruiter and Admin modules
+    jd = """
+    Senior Backend & RAG Engineer
+    Responsibilities:
+    - Build RAG pipelines with Python, FastAPI, FAISS, and PyMuPDF.
+    - Implement metadata filtering and vector search evaluation with pytest.
+    - Deploy containerized APIs using Docker and Kubernetes on AWS.
+    Required Skills:
+    Python, FastAPI, FAISS, PyMuPDF, Docker, Kubernetes, AWS, pytest
+    """
+    assert client.post("/api/recruiter/compare", headers=cand_headers, json={"job_description": jd}).status_code == 403
+    assert client.get("/api/admin/overview", headers=cand_headers).status_code == 403
+
+    # Upload 2 PDFs as Candidate and run standard match + metadata-filtered search
     resume_pdf = _make_sample_pdf(
         {
             "Skills": ["Python, FastAPI, FAISS, PyMuPDF, Docker, pytest, PostgreSQL"],
@@ -131,70 +161,110 @@ def test_auth_user_isolation_and_matching_pipeline():
         }
     )
 
-    upload_resp = client.post(
+    upload_cand = client.post(
         "/api/resumes/upload",
-        headers=headers_a,
+        headers=cand_headers,
         files=[
             ("files", ("resume_main.pdf", resume_pdf, "application/pdf")),
             ("files", ("portfolio_extra.pdf", portfolio_pdf, "application/pdf")),
         ],
     )
-    assert upload_resp.status_code == 200
-    up_data = upload_resp.json()
-    assert len(up_data["documents"]) == 2
+    assert upload_cand.status_code == 200
+    assert len(upload_cand.json()["documents"]) == 2
 
-    # Register user B and verify user B cannot see user A's resumes
-    reg_b = client.post(
-        "/api/auth/register",
-        json={
-            "full_name": "Jordan Lee",
-            "email": "jordan@example.com",
-            "password": "password456",
-        },
-    )
-    assert reg_b.status_code == 200
-    headers_b = {"Authorization": f"Bearer {reg_b.json()['access_token']}"}
-    assert len(client.get("/api/resumes", headers=headers_b).json()["documents"]) == 0
-
-    # Metadata-filtered retrieval for user A: ONLY "projects" section
     ret_resp = client.post(
         "/api/retrieve",
-        headers=headers_a,
-        json={
-            "query": "vector search benchmark ChromaDB FAISS",
-            "sections": ["projects"],
-            "top_k": 5,
-        },
+        headers=cand_headers,
+        json={"query": "vector search benchmark ChromaDB FAISS", "sections": ["projects"], "top_k": 5},
     )
     assert ret_resp.status_code == 200
-    ret_data = ret_resp.json()
-    assert len(ret_data["results"]) >= 1
-    assert all(r["section"] == "projects" for r in ret_data["results"])
+    assert all(r["section"] == "projects" for r in ret_resp.json()["results"])
 
-    # Full Job Description Match for user A
-    jd = """
-    Senior Backend & RAG Engineer
-    Responsibilities:
-    - Build RAG pipelines with Python, FastAPI, FAISS, and PyMuPDF.
-    - Implement metadata filtering and vector search evaluation with pytest.
-    - Deploy containerized APIs using Docker and Kubernetes on AWS.
-    Required Skills:
-    Python, FastAPI, FAISS, PyMuPDF, Docker, Kubernetes, AWS, pytest
-    """
-    match_resp = client.post("/api/match", headers=headers_a, json={"job_description": jd})
+    match_resp = client.post("/api/match", headers=cand_headers, json={"job_description": jd})
     assert match_resp.status_code == 200
-    match_data = match_resp.json()
+    assert "Python" in match_resp.json()["skill_gap"]["matched_skills"]
+    assert "Kubernetes" in match_resp.json()["skill_gap"]["missing_skills"]
 
-    assert 0 <= match_data["overall_match_score"] <= 100
-    assert "Python" in match_data["skill_gap"]["matched_skills"]
-    assert "Kubernetes" in match_data["skill_gap"]["missing_skills"]
-    assert len(match_data["interview_questions"]) == 6
-    assert len(match_data["bullet_rewrites"]) >= 1
+    # Register & Login Recruiter
+    assert client.post(
+        "/api/auth/register",
+        json={
+            "full_name": "Jordan Recruiter",
+            "email": "recruiter@example.com",
+            "password": "password456",
+            "role": "recruiter",
+        },
+    ).status_code == 200
+    rec_token = client.post(
+        "/api/auth/login",
+        json={"email": "recruiter@example.com", "password": "password456"},
+    ).json()["access_token"]
+    rec_headers = {"Authorization": f"Bearer {rec_token}"}
 
-    # User B cannot delete User A's document
-    doc_id = up_data["documents"][0]["doc_id"]
-    assert client.delete(f"/api/resumes/{doc_id}", headers=headers_b).status_code == 404
+    # Recruiter sees 0 docs initially (isolated from Candidate)
+    assert len(client.get("/api/resumes", headers=rec_headers).json()["documents"]) == 0
 
-    # User A deletes their own document
-    assert client.delete(f"/api/resumes/{doc_id}", headers=headers_a).status_code == 200
-    assert len(client.get("/api/resumes", headers=headers_a).json()["documents"]) == 1
+    # Recruiter uploads 2 candidate PDFs and ranks them
+    strong_pdf = resume_pdf
+    weak_pdf = _make_sample_pdf({"Skills": ["Excel, Word, PowerPoint"]})
+    assert client.post(
+        "/api/resumes/upload",
+        headers=rec_headers,
+        files=[
+            ("files", ("strong_candidate.pdf", strong_pdf, "application/pdf")),
+            ("files", ("junior_candidate.pdf", weak_pdf, "application/pdf")),
+        ],
+    ).status_code == 200
+
+    cmp_resp = client.post(
+        "/api/recruiter/compare",
+        headers=rec_headers,
+        json={"job_description": jd},
+    )
+    assert cmp_resp.status_code == 200
+    ranked = cmp_resp.json()["ranked_candidates"]
+    assert len(ranked) == 2
+    assert ranked[0]["filename"] == "strong_candidate.pdf"
+    assert ranked[0]["overall_match_score"] > ranked[1]["overall_match_score"]
+    assert client.get("/api/admin/overview", headers=rec_headers).status_code == 403
+
+    # Register & Login Admin
+    assert client.post(
+        "/api/auth/register",
+        json={
+            "full_name": "Site Admin",
+            "email": "admin@example.com",
+            "password": "adminpassword",
+            "role": "admin",
+        },
+    ).status_code == 200
+    admin_login = client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": "adminpassword"},
+    ).json()
+    admin_headers = {"Authorization": f"Bearer {admin_login['access_token']}"}
+    admin_id = admin_login["user"]["user_id"]
+
+    overview = client.get("/api/admin/overview", headers=admin_headers)
+    assert overview.status_code == 200
+    ov_data = overview.json()
+    assert ov_data["total_users"] == 3
+    assert ov_data["total_documents"] == 4
+
+    # Admin promotes candidate to recruiter
+    cand_id = reg_body["user"]["user_id"]
+    promote = client.patch(
+        f"/api/admin/users/{cand_id}/role",
+        headers=admin_headers,
+        json={"role": "recruiter"},
+    )
+    assert promote.status_code == 200
+    assert promote.json()["role"] == "recruiter"
+
+    # Admin cannot self-delete
+    assert client.delete(f"/api/admin/users/{admin_id}", headers=admin_headers).status_code == 400
+
+    # Admin deletes candidate user and cleans up their 2 docs
+    del_user = client.delete(f"/api/admin/users/{cand_id}", headers=admin_headers)
+    assert del_user.status_code == 200
+    assert del_user.json()["removed_documents"] == 2

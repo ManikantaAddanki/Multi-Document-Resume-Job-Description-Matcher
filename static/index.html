@@ -16,6 +16,7 @@
 
       <div id="userNav" class="nav-actions hidden">
         <span id="currentUserLabel" class="user-label"></span>
+        <span id="currentUserRole" class="role-badge"></span>
         <input
           type="password"
           id="geminiKeyInput"
@@ -39,7 +40,9 @@
       <!-- Login Form -->
       <form id="loginForm" class="auth-form">
         <h2>Welcome back</h2>
-        <p class="help-text">Sign in to manage your uploaded resumes and job matches.</p>
+        <p class="help-text">Sign in to open your workspace.</p>
+
+        <div id="loginSuccess" class="form-success hidden"></div>
 
         <label class="field-label" for="loginEmail">Email</label>
         <input type="email" id="loginEmail" required placeholder="you@example.com" autocomplete="email" />
@@ -54,13 +57,20 @@
       <!-- Register Form -->
       <form id="registerForm" class="auth-form hidden">
         <h2>Create your account</h2>
-        <p class="help-text">Register to keep your resumes private and organized.</p>
+        <p class="help-text">Choose your role module and register. You will be redirected to sign in.</p>
 
         <label class="field-label" for="regName">Full name</label>
         <input type="text" id="regName" required minlength="2" placeholder="Your full name" autocomplete="name" />
 
         <label class="field-label" for="regEmail">Email</label>
         <input type="email" id="regEmail" required placeholder="you@example.com" autocomplete="email" />
+
+        <label class="field-label" for="regRole">Account module</label>
+        <select id="regRole" required>
+          <option value="candidate">Candidate — Match my resume &amp; interview prep</option>
+          <option value="recruiter">Recruiter — Screen &amp; rank multiple resumes</option>
+          <option value="admin">Admin — Manage users, roles &amp; documents</option>
+        </select>
 
         <label class="field-label" for="regPassword">Password</label>
         <input type="password" id="regPassword" required minlength="6" placeholder="At least 6 characters" autocomplete="new-password" />
@@ -81,7 +91,7 @@
           <label class="upload-box" id="dropzone">
             <input type="file" id="pdfInput" accept=".pdf" multiple hidden />
             <span class="upload-title">Choose PDF files or drag them here</span>
-            <span class="upload-hint">You can upload multiple resumes or project files</span>
+            <span class="upload-hint">Upload one or multiple resumes</span>
           </label>
           <div id="uploadStatus" class="status-note"></div>
         </section>
@@ -111,7 +121,7 @@
         <div id="backendStatus" class="status-footer">Checking server...</div>
       </aside>
 
-      <!-- Right Column: Job Description & Results -->
+      <!-- Right Column: Job Description & Role Modules -->
       <section class="main-col">
         <section class="panel">
           <div class="panel-header">
@@ -120,20 +130,24 @@
           </div>
           <textarea
             id="jdInput"
-            rows="7"
+            rows="6"
             placeholder="Paste the job description here (responsibilities, required skills, qualifications)..."
           ></textarea>
           <div class="form-actions">
             <button id="runMatchBtn" class="btn btn-primary" type="button">Check Match &amp; Suggestions</button>
-            <span id="matchSpinner" class="muted hidden">Analyzing resumes...</span>
+            <button id="runCompareBtn" class="btn btn-outline hidden" type="button">Rank All Uploaded Candidates</button>
+            <span id="matchSpinner" class="muted hidden">Running analysis...</span>
           </div>
         </section>
 
         <div class="subtabs">
           <button class="subtab-btn active" data-tab="matchTab" type="button">Match Report</button>
           <button class="subtab-btn" data-tab="retrieveTab" type="button">Search Resume Chunks</button>
+          <button id="recruiterTabBtn" class="subtab-btn hidden" data-tab="recruiterTab" type="button">Candidate Ranking</button>
+          <button id="adminTabBtn" class="subtab-btn hidden" data-tab="adminTab" type="button">Admin Panel</button>
         </div>
 
+        <!-- Candidate / General Match Tab -->
         <div id="matchTab" class="tab-panel active">
           <div id="emptyResults" class="panel muted">
             Upload at least one PDF resume, paste a job description above, and click <strong>Check Match &amp; Suggestions</strong>.
@@ -192,6 +206,7 @@
           </div>
         </div>
 
+        <!-- Chunk Search Tab -->
         <div id="retrieveTab" class="tab-panel">
           <section class="panel">
             <h3>Search Indexed Resume Sections</h3>
@@ -201,6 +216,37 @@
               <button id="runRetrieveBtn" class="btn btn-primary" type="button">Search</button>
             </div>
             <div id="retrieveResults" class="stack" style="margin-top: 14px;"></div>
+          </section>
+        </div>
+
+        <!-- Recruiter Module Tab -->
+        <div id="recruiterTab" class="tab-panel">
+          <section class="panel">
+            <div class="panel-header">
+              <h3>Candidate Ranking Shortlist</h3>
+              <span class="muted small">Scores each uploaded resume separately against the job description</span>
+            </div>
+            <div id="recruiterResults">
+              <p class="muted">Upload two or more candidate PDFs, paste the job description above, and click <strong>Rank All Uploaded Candidates</strong>.</p>
+            </div>
+          </section>
+        </div>
+
+        <!-- Admin Module Tab -->
+        <div id="adminTab" class="tab-panel">
+          <div class="admin-stats" id="adminStats"></div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h3>Registered Users</h3>
+              <button id="refreshAdminBtn" class="btn btn-outline btn-sm" type="button">Refresh</button>
+            </div>
+            <div id="adminUsersTable" class="table-wrap"></div>
+          </section>
+
+          <section class="panel">
+            <h3>All Indexed Resumes</h3>
+            <div id="adminDocsTable" class="table-wrap"></div>
           </section>
         </div>
       </section>

@@ -1,5 +1,6 @@
 """FastAPI entrypoint for the Multi-Document Resume & Job Description Matcher."""
 
+from collections import Counter
 from pathlib import Path
 from typing import List, Optional
 
@@ -10,20 +11,26 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
 from app.models import (
+    AdminOverviewResponse,
+    AdminUserSummary,
     AuthResponse,
     DocumentListResponse,
     DocumentSummary,
     LoginRequest,
     MatchRequest,
     MatchResponse,
+    RecruiterCompareRequest,
+    RecruiterCompareResponse,
     RegisterRequest,
+    RegisterResponse,
     RetrievalRequest,
     RetrievalResponse,
     ResumeChunk,
+    RoleUpdateRequest,
     UploadResponse,
     UserPublic,
 )
-from app.services.auth_service import auth_service, get_current_user
+from app.services.auth_service import auth_service, get_current_user, require_roles
 from app.services.matcher import CareerMatcherService
 from app.services.pdf_parser import parse_resume_pdf
 
@@ -62,21 +69,24 @@ def health_check():
     }
 
 
-@app.post("/api/auth/register", response_model=AuthResponse)
+@app.post("/api/auth/register", response_model=RegisterResponse)
 def register(req: RegisterRequest):
-    """Create a new user account and return an access token."""
+    """Create a new user account and prompt the user to sign in on the login page."""
     try:
         user = auth_service.register_user(
             full_name=req.full_name,
             email=req.email,
             password=req.password,
+            role=req.role,
         )
     except ValueError as exc:
         status_code = 409 if "already exists" in str(exc).lower() else 400
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
-    token = auth_service.create_access_token(user)
-    return AuthResponse(access_token=token, user=user)
+    return RegisterResponse(
+        message="Account created successfully. Please sign in to continue.",
+        user=user,
+    )
 
 
 @app.post("/api/auth/login", response_model=AuthResponse)
@@ -169,15 +179,15 @@ def get_document_chunks(
     section: Optional[str] = None,
     current_user: UserPublic = Depends(get_current_user),
 ):
-    """Inspect section-tagged chunks for a specific document owned by the user."""
+    """Inspect section-tagged chunks for a specific document owned by the user (or any doc for admin)."""
     doc = matcher_service.store.documents.get(doc_id)
-    if not doc or doc.user_id != current_user.user_id:
+    if not doc or (doc.user_id != current_user.user_id and current_user.role != "admin"):
         raise HTTPException(status_code=404, detail="Document not found.")
     sections = [section] if section else None
     return matcher_service.store.get_chunks(
         sections=sections,
         doc_ids=[doc_id],
-        user_id=current_user.user_id,
+        user_id=doc.user_id,
     )
 
 
@@ -227,3 +237,98 @@ def match_job_description(
         return matcher_service.match_job_description(req, user_id=current_user.user_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# --- Recruiter / Hiring Manager Module ---
+
+@app.post("/api/recruiter/compare", response_model=RecruiterCompareResponse)
+def compare_candidates(
+    req: RecruiterCompareRequest,
+    x_gemini_api_key: Optional[str] = Header(default=None),
+    current_user: UserPublic = Depends(require_roles("recruiter", "admin")),
+):
+    """Rank multiple uploaded candidate resumes side-by-side against a job description."""
+    matcher_service.set_runtime_api_key(x_gemini_api_key)
+    try:
+        return matcher_service.compare_candidates(req, user_id=current_user.user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# --- Admin Module ---
+
+@app.get("/api/admin/overview", response_model=AdminOverviewResponse)
+def admin_overview(
+    current_user: UserPublic = Depends(require_roles("admin")),
+):
+    """Return system-wide user, role, and indexed document metrics for administrators."""
+    users = auth_service.list_users()
+    all_docs = matcher_service.store.list_documents()
+    doc_counts = Counter(d.user_id for d in all_docs)
+    role_counts = Counter(u.role for u in users)
+
+    user_summaries = [
+        AdminUserSummary(
+            user_id=u.user_id,
+            full_name=u.full_name,
+            email=u.email,
+            role=u.role,
+            created_at=u.created_at,
+            document_count=doc_counts.get(u.user_id, 0),
+        )
+        for u in users
+    ]
+
+    return AdminOverviewResponse(
+        total_users=len(users),
+        role_counts=dict(role_counts),
+        total_documents=len(all_docs),
+        total_chunks=len(matcher_service.store.chunks),
+        embedding_backend=matcher_service.embedder.active_backend,
+        llm_backend=matcher_service.llm.active_backend,
+        users=user_summaries,
+        documents=all_docs,
+    )
+
+
+@app.patch("/api/admin/users/{user_id}/role", response_model=UserPublic)
+def admin_update_user_role(
+    user_id: str,
+    req: RoleUpdateRequest,
+    current_user: UserPublic = Depends(require_roles("admin")),
+):
+    """Update a user's role (candidate | recruiter | admin)."""
+    if user_id == current_user.user_id and req.role.strip().lower() != "admin":
+        raise HTTPException(status_code=400, detail="You cannot remove your own admin role.")
+    try:
+        return auth_service.update_user_role(user_id=user_id, new_role=req.role)
+    except ValueError as exc:
+        status_code = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(
+    user_id: str,
+    current_user: UserPublic = Depends(require_roles("admin")),
+):
+    """Delete a user account and remove their indexed resume documents."""
+    if user_id == current_user.user_id:
+        raise HTTPException(status_code=400, detail="You cannot delete your own active admin account.")
+    deleted = auth_service.delete_user(user_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="User not found.")
+    removed_docs = matcher_service.store.clear_user_documents(user_id)
+    return {"deleted_user_id": user_id, "removed_documents": removed_docs}
+
+
+@app.delete("/api/admin/resumes/{doc_id}")
+def admin_delete_resume(
+    doc_id: str,
+    current_user: UserPublic = Depends(require_roles("admin")),
+):
+    """Allow an administrator to remove any indexed document."""
+    removed = matcher_service.store.delete_document(doc_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"deleted_doc_id": doc_id, "total_chunks": len(matcher_service.store.chunks)}
